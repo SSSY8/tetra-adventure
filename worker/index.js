@@ -13,7 +13,7 @@
 
 const OLD = 'https://sssy8.github.io';          // where the game lived before. From there, and from nowhere else, another page may hand saved games over
 const DAY = 86400000, COOKIE = '__Host-tetra', KEEP = 400 * 86400, STAY = 30;          // STAY: so many days an older state of a saved game is kept
-const MOST = { log: 700000, save: 500000, code: 900000, take: 200 };          // letters a message may have
+const MOST = { log: 360000, save: 90000, code: 600000, take: 200 }, WEIGHT = 30000;          // letters a message may have. WEIGHT: a long one counts as several, so that nobody can fill the database in a few minutes (a saved game has about 3,000, a piece of a log 300)
 const PACK = /^[ZP][A-Za-z0-9+/]{2,}={0,2}$/, KINDS = ['fight', 'mini', 'bought'], ENDS = ['w', 'l', 'd', 'x', 'b'];
 
 const say = (text, status = 200, more = {}) => new Response(text, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-robots-tag': 'noindex', ...more } });
@@ -103,8 +103,8 @@ export default {
     if (!old && (request.method === 'GET' ? site && site !== 'same-origin' : from !== url.origin)) return say('not from here', 403);
     try {
       // a limit per visitor and minute. His internet address is only the name of the counter and is kept nowhere
-      const guard = way === takeCode || way === makeCode ? env.CODES : env.CALLS, ip = request.headers.get('cf-connecting-ip') || 'nobody';
-      if (guard && !(await guard.limit({ key: ip })).success) return say('too often', 429, old ? { 'access-control-allow-origin': OLD } : {});
+      const guard = way === takeCode || way === makeCode ? env.CODES : env.CALLS, ip = request.headers.get('cf-connecting-ip') || 'nobody', size = request.method === 'GET' ? 0 : +(request.headers.get('content-length') || MOST.code);
+      if (guard && !(await guard.limit({ key: ip, delta: 1 + Math.min(10, Math.floor(size / WEIGHT)) })).success) return say('too often', 429, old ? { 'access-control-allow-origin': OLD } : {});
       return await way(request, env, old);
     } catch (e) {
       console.error(JSON.stringify({ what, error: String(e && e.message || e).slice(0, 300) }));
