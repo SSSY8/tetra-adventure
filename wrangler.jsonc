@@ -1,0 +1,12 @@
+// The game on Cloudflare: https://play.tetra-adventure.workers.dev
+// The page and its pictures are plain files; only /api/ runs the small program in worker/, which talks to the database.
+{
+  "name": "play",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "directory": ".", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "tetra-adventure", "database_id": "f28a35bc-3a74-44b2-8c61-6d37ad9262cc" }],
+  "observability": { "enabled": true, "traces": { "enabled": false } }
+}
