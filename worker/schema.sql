@@ -51,3 +51,6 @@ CREATE TABLE IF NOT EXISTS hires(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS hires_owner ON hires(owner, at);
 CREATE INDEX IF NOT EXISTS hires_who ON hires(who, at);
+
+-- names of players who have not come yet: nobody else gets them. devices: where they played before (the page's own number of the browser)
+CREATE TABLE IF NOT EXISTS held(player TEXT PRIMARY KEY, devices TEXT NOT NULL) STRICT, WITHOUT ROWID;
