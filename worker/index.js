@@ -6,6 +6,9 @@
    GET  /api/save   the way back, for a browser that has forgotten them
    POST /api/code   hands saved games over to another browser: they lie here for a day, under a code
    POST /api/take   gives them to whoever knows the code
+   POST /api/play   the players among each other: names, friends, raids. What is wanted stands in the message (do), who asks says the key of the player
+
+   A PLAYER is one of the three seats of a browser, with a name that exists only once. Whoever joins gets a key for him, 64 signs; it lies in his saved game and nowhere else. A copy of a saved game comes here without its keys, and whoever gets it back gets new ones (players).
 
    No passwords, no e-mail addresses and no internet addresses are kept. Of every secret only its fingerprint (SHA-256) lies in the database.
    Every value goes into the database as a bound parameter, never as part of a command. Nothing that a player sends is ever shown as a part of a page.
@@ -13,7 +16,9 @@
 
 const OLD = 'https://sssy8.github.io';          // where the game lived before. From there, and from nowhere else, another page may hand saved games over
 const DAY = 86400000, COOKIE = '__Host-tetra', KEEP = 400 * 86400, STAY = 30;          // STAY: so many days an older state of a saved game is kept
-const MOST = { log: 360000, save: 90000, code: 600000, take: 200 }, WEIGHT = 30000;          // letters a message may have. WEIGHT: a long one counts as several, so that nobody can fill the database in a few minutes (a saved game has about 3,000, a piece of a log 300)
+const MOST = { log: 360000, save: 90000, code: 600000, take: 200, play: 4000 }, WEIGHT = 30000;          // letters a message may have. WEIGHT: a long one counts as several, so that nobody can fill the database in a few minutes (a saved game has about 3,000, a piece of a log 300)
+const HERO = /^[a-z]{2,16}$/, CARD = /^[a-z0-9:~+*!^%_-]{2,64}$/, SHAPE = /^[a-z0-9-]{1,40}$/, ID = /^[a-z0-9]{12}$/, KEY = /^[0-9a-f]{64}$/;
+const FRIENDS = 50, ASKED = 20, KEYS = 12, HIRES = 3, ADS = 24, FEE = [5, 150];          // HIRES: so many raids a day a player can be hired for
 const PACK = /^[ZP][A-Za-z0-9+/]{2,}={0,2}$/, KINDS = ['fight', 'mini', 'bought'], ENDS = ['w', 'l', 'd', 'x', 'b'];
 
 const say = (text, status = 200, more = {}) => new Response(text, { status, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-robots-tag': 'noindex', ...more } });
@@ -38,8 +43,9 @@ async function read(request, max) {
   for await (const part of request.body) { n += part.byteLength; if (n > max) return null; parts.push(part); }
   return new TextDecoder().decode(await new Blob(parts).arrayBuffer());
 }
+const parseList = t => { try { const l = JSON.parse(t); return Array.isArray(l) ? l : []; } catch { return []; } };
 const parse = text => { try { const d = JSON.parse(text); return d && typeof d === 'object' && !Array.isArray(d) ? d : null; } catch { return null; } };
-const secretOf = request => (/(?:^|;\s*)__Host-tetra=([0-9a-f]{64})(?:;|$)/.exec(request.headers.get('cookie') || '') || [])[1];
+const secret = () => hex(crypto.getRandomValues(new Uint8Array(32))), secretOf = request => (/(?:^|;\s*)__Host-tetra=([0-9a-f]{64})(?:;|$)/.exec(request.headers.get('cookie') || '') || [])[1];
 
 const goodSender = d => d && typeof d.id === 'string' && /^[a-z0-9]{1,16}$/.test(d.id) && typeof d.v === 'string' && /^[0-9a-z.]{1,12}$/.test(d.v) && typeof d.z === 'string' && PACK.test(d.z);
 
@@ -56,43 +62,119 @@ async function takeLog(request, env) {
   return say('ok');
 }
 
+/* ---------- the copy of the saved games ---------- */
+// the keys that came along with a copy: {player: key}. Only what is true is written down, as a list of players. before: the players of the last copy of this browser. They stay, even if their key has gone in the meantime
+async function ownersOf(keys, env, before) {
+  const L = Object.entries(keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : {}).filter(([id, k]) => ID.test(id) && (KEY.test(k) || k === '')).slice(0, 3); if (!L.length) return '[]';
+  const had = parseList(before), prints = await Promise.all(L.map(q => fingerprint(q[1]))), r = await env.DB.prepare('SELECT hash,player FROM keys WHERE hash IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(prints)).all();
+  return JSON.stringify(L.filter((q, i) => had.includes(q[0]) || r.results.some(x => x.hash === prints[i] && x.player === q[0])).map(q => q[0]));
+}
+// new keys for the players of a copy: every browser has its own one, the oldest beyond KEYS go
+async function newKeys(list, env) {
+  const L = parseList(list || '[]').filter(id => ID.test(id)).slice(0, 3), out = {}, jobs = [], now = Date.now();
+  for (const id of L) { const k = secret(); out[id] = k; jobs.push(env.DB.prepare('INSERT INTO keys(hash,player,at) VALUES(?1,?2,?3)').bind(await fingerprint(k), id, now), env.DB.prepare('DELETE FROM keys WHERE player=?1 AND hash NOT IN (SELECT hash FROM keys WHERE player=?1 ORDER BY at DESC LIMIT ?2)').bind(id, KEYS)); }
+  if (jobs.length) await env.DB.batch(jobs);
+  return out;
+}
+
 async function keepSave(request, env) {
   const d = parse(await read(request, MOST.save));
   if (!goodSender(d)) return say('not a saved game', 400);
-  const secret = secretOf(request) || hex(crypto.getRandomValues(new Uint8Array(32))), key = await fingerprint(secret), now = Date.now(), day = Math.floor(now / DAY);
+  const own = secretOf(request) || secret(), key = await fingerprint(own), now = Date.now(), day = Math.floor(now / DAY), had = await env.DB.prepare('SELECT players FROM saves WHERE key=?1').bind(key).first();
   await env.DB.batch([
     // the first save of a day puts the last state of the day before aside, so that no mistake can wipe out a game for good
     env.DB.prepare('INSERT OR IGNORE INTO saves_before(key,day,version,pack) SELECT key, ?2, version, pack FROM saves WHERE key=?1').bind(key, day),
     env.DB.prepare('DELETE FROM saves_before WHERE key=?1 AND day<?2').bind(key, day - STAY),
-    env.DB.prepare(`INSERT INTO saves(key,born,at,device,who,version,pack) VALUES(?1,?2,?2,?3,?4,?5,?6)
-      ON CONFLICT(key) DO UPDATE SET at=?2, device=?3, who=?4, version=?5, pack=?6`).bind(key, now, d.id, words(d.who, 120), d.v, d.z),
+    env.DB.prepare(`INSERT INTO saves(key,born,at,device,who,version,pack,players) VALUES(?1,?2,?2,?3,?4,?5,?6,?7)
+      ON CONFLICT(key) DO UPDATE SET at=?2, device=?3, who=?4, version=?5, pack=?6, players=?7`).bind(key, now, d.id, words(d.who, 120), d.v, d.z, await ownersOf(d.keys, env, had && had.players)),
   ]);
-  return say('ok', 200, { 'set-cookie': `${COOKIE}=${secret}; Path=/; Max-Age=${KEEP}; Secure; HttpOnly; SameSite=Strict` });
+  return say('ok', 200, { 'set-cookie': `${COOKIE}=${own}; Path=/; Max-Age=${KEEP}; Secure; HttpOnly; SameSite=Strict` });
 }
 
 async function giveSave(request, env) {
-  const secret = secretOf(request), r = secret && await env.DB.prepare('SELECT pack FROM saves WHERE key=?1').bind(await fingerprint(secret)).first();
-  return say(r ? r.pack : '');
+  const own = secretOf(request), r = own && await env.DB.prepare('SELECT pack,players FROM saves WHERE key=?1').bind(await fingerprint(own)).first();
+  return say(r ? JSON.stringify({ z: r.pack, keys: await newKeys(r.players, env) }) : '');
 }
 
 async function makeCode(request, env, old) {
-  const pack = await read(request, MOST.code), more = old ? { 'access-control-allow-origin': OLD, vary: 'origin' } : {};
-  if (!pack || !PACK.test(pack)) return say('not a saved game', 400, more);
+  const more = old ? { 'access-control-allow-origin': OLD, vary: 'origin' } : {}, body = await read(request, MOST.code), d = old || body && PACK.test(body) ? { z: body } : parse(body);          // the old address knows no players and sends the bare pack
+  if (!d || typeof d.z !== 'string' || !PACK.test(d.z)) return say('not a saved game', 400, more);
   const code = letters(old ? 26 : 8), now = Date.now();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM codes WHERE until<?1').bind(now),
-    env.DB.prepare('INSERT INTO codes(code,until,pack) VALUES(?1,?2,?3)').bind(await fingerprint(code), now + DAY, pack),
+    env.DB.prepare('INSERT INTO codes(code,until,pack,players) VALUES(?1,?2,?3,?4)').bind(await fingerprint(code), now + DAY, d.z, await ownersOf(d.keys, env)),
   ]);
   return say(code, 200, more);
 }
 
 async function takeCode(request, env) {
   const code = (await read(request, MOST.take) || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
-  const r = /^[0-9A-Z]{8}([0-9A-Z]{18})?$/.test(code) && await env.DB.prepare('SELECT pack FROM codes WHERE code=?1 AND until>?2').bind(await fingerprint(code), Date.now()).first();
-  return r ? say(r.pack) : say('no such code', 404);
+  const r = /^[0-9A-Z]{8}([0-9A-Z]{18})?$/.test(code) && await env.DB.prepare('SELECT pack,players FROM codes WHERE code=?1 AND until>?2').bind(await fingerprint(code), Date.now()).first();
+  return r ? say(JSON.stringify({ z: r.pack, keys: await newKeys(r.players, env) })) : say('no such code', 404);
 }
 
-const WAYS = { 'POST /api/log': takeLog, 'POST /api/save': keepSave, 'GET /api/save': giveSave, 'POST /api/code': makeCode, 'POST /api/take': takeCode };
+/* ---------- the players among each other ---------- */
+// how a name is compared: without capitals, accents, spaces and signs. So Lisa, LISA and Li-sa are the same
+const fold = name => name.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const NAME = /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .'’_-]*$/u, plain = name => typeof name === 'string' ? name.normalize('NFC').replace(/\s+/g, ' ').trim() : '';
+// names that belong to nobody, and words that no name may contain (numbers read as letters). Strangers see these names, children among them
+const KEPT = new Set('admin administrator moderator mod support staff official system server tetra tetraadventure tetraseasons orin sageorin aurora eclipse duskmane mayor mayorflint claude anthropic y8 nobody anonymous player newplayer testplayer you me'.split(' '));
+// RUDE: nowhere in a name. SOFT: not as a word of its own, because they are parts of good names as well (Yoshito, Grape, Hancock, Monique, Conor)
+const RUDE = 'fuck cunt bitch whore slut nigg fagg pussy penis vagina porn sexy blowjob rapist hitler holocaust kkk retard tranny chink jizz milf paedo molest suicide killyou killme bullshit shithead dickhead bastard salope encule connard batard merde arschloch fotze hurensohn wichser schlampe pendejo mierda cabron maricon'.split(' ');
+const SOFT = new Set('shit shitty rape anal dick dicks cock cocks spic kike wank wanker pute puta nique nazi nazis pedo ass arse asshole tit tits cum fag fags sex gay homo sperm hoe coon cono negro'.split(' ')), asLetters = f => f.replace(/0/g, 'o').replace(/[1!]/g, 'i').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's').replace(/7/g, 't').replace(/8/g, 'b');
+const okName = name => { const n = [...name].length, f = fold(name), l = asLetters(f), parts = name.split(/[^\p{L}\p{N}\p{M}]+/u).map(q => asLetters(fold(q))); return n >= 2 && n <= 14 && NAME.test(name) && [...f].length >= 2 && !KEPT.has(f) && !RUDE.some(w => f.includes(w) || l.includes(w)) && !SOFT.has(l) && !parts.some(q => SOFT.has(q)); };
+
+const answer = o => say(JSON.stringify(o)), lowId = () => [...crypto.getRandomValues(new Uint8Array(12))].map(b => 'abcdefghjkmnpqrstuvwxyz234567'[b % 29]).join('');
+// what a player shows of himself. Whatever isn't what it should be is left out
+const look = d => [HERO.test(d.hero) ? d.hero : 'mira', typeof d.fit === 'string' && /^[a-z-]{2,20}$/.test(d.fit) ? d.fit : '', Math.max(1, number(d.level, 999)), number(d.won, 9999), typeof d.card === 'string' && CARD.test(d.card) ? d.card : null, typeof d.shape === 'string' && SHAPE.test(d.shape) ? d.shape : null, JSON.stringify((Array.isArray(d.deck) ? d.deck : []).filter(e => typeof e === 'string' && CARD.test(e)).slice(0, 9))];
+const today = () => Math.floor(Date.now() / DAY) * DAY;
+
+const DO = {
+  // is this name free? Also for somebody who is still writing it
+  async name(d, env) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const r = await env.DB.prepare('SELECT id FROM players WHERE fold=?1').bind(fold(name)).first(), mine = Array.isArray(d.mine) ? d.mine : []; return !r ? { ok: 1 } : mine.includes(r.id) ? { ok: 1, is: r.id } : { no: 'taken' }; },          // mine: the players of this browser. is: it is one of them
+  // a free name for somebody who doesn't want to think of one
+  async idea(d, env) { const base = plain(d.name).slice(0, 10) || 'Hero', L = Array.from({ length: 6 }, (_, i) => `${base} ${(crypto.getRandomValues(new Uint32Array(1))[0] % (i < 3 ? 90 : 900)) + (i < 3 ? 10 : 100)}`), r = await env.DB.prepare('SELECT fold FROM players WHERE fold IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(L.map(fold))).all(), had = r.results.map(q => q.fold); return { name: okName(base) ? L.find(n => !had.includes(fold(n))) || '' : '' }; },
+  async join(d, env, ip) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; if (env.CODES && !(await env.CODES.limit({ key: ip, delta: 3 })).success) return { no: 'often' }; const id = lowId(), key = secret(), now = Date.now();
+    const r = await env.DB.prepare('INSERT INTO players(id,name,fold,hero,fit,level,won,card,shape,deck,born,seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(fold) DO NOTHING').bind(id, name, fold(name), ...look(d), now).run();
+    if (!r.meta.changes) return { no: 'taken' }; await env.DB.prepare('INSERT INTO keys(hash,player,at) VALUES(?1,?2,?3)').bind(await fingerprint(key), id, now).run(); return { id, key, name }; },
+};
+const MINE = {
+  async rename(d, env, me) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const had = await env.DB.prepare('SELECT id FROM players WHERE fold=?1').bind(fold(name)).first(); if (had && had.id !== me) return { no: 'taken' };
+    try { await env.DB.prepare('UPDATE players SET name=?2, fold=?3 WHERE id=?1').bind(me, name, fold(name)).run(); } catch (e) { if (/UNIQUE/i.test(String(e && e.message))) return { no: 'taken' }; throw e; } return { ok: 1, name }; },
+  // how the player looks now, and what is new for him: who asks for his friendship, and who has taken him along to a raid
+  async tell(d, env, me) { const on = d.ad ? 1 : 0, fee = Math.min(FEE[1], Math.max(FEE[0], number(d.fee, 999))); await env.DB.prepare('UPDATE players SET hero=?2, fit=?3, level=?4, won=?5, card=?6, shape=?7, deck=?8, ad=?9, fee=?10, says=?11, seen=?12 WHERE id=?1').bind(me, ...look(d), on, fee, number(d.says, 99), Date.now()).run(); return MINE.news(d, env, me); },
+  async news(d, env, me) { const [a, h] = await env.DB.batch([env.DB.prepare('SELECT COUNT(*) n FROM friends WHERE b=?1 AND ok=0').bind(me), env.DB.prepare('SELECT h.id,h.boss,h.fee,h.won,p.name,p.hero,p.fit FROM hires h LEFT JOIN players p ON p.id=h.who WHERE h.owner=?1 AND h.told=0 ORDER BY h.id LIMIT 20').bind(me)]); return { asks: a.results[0].n, hires: h.results }; },
+  async paid(d, env, me) { await env.DB.prepare('UPDATE hires SET told=1 WHERE owner=?1 AND told=0 AND id<=?2').bind(me, number(d.upto, 1e12)).run(); return { ok: 1 }; },
+  // FRIENDS: both have to want it. a has asked b · ok 1: they are friends, 0: not answered yet, -1: b has said no (a is told nothing, and nobody can ask b again and again), -2: and a has taken it back
+  async friends(d, env, me) { const r = await env.DB.prepare(`SELECT f.a=?1 mine, f.ok, p.id, p.name, p.hero, p.fit, p.level, p.won, p.card, p.shape FROM friends f JOIN players p ON p.id=CASE WHEN f.a=?1 THEN f.b ELSE f.a END WHERE (f.a=?1 AND f.ok>-2) OR (f.b=?1 AND f.ok>=0) ORDER BY f.ok=1, p.seen DESC LIMIT 120`).bind(me).all();
+    return { list: r.results.map(({ mine, ok, card, shape, won, ...q }) => ok === 1 ? { ...q, won, card, shape, state: 'friend' } : { ...q, state: mine ? 'asked' : 'asks' }) }; },
+  async befriend(d, env, me) { const f = fold(plain(d.name)), who = f && await env.DB.prepare('SELECT id,name FROM players WHERE fold=?1').bind(f).first(); if (!who) return { no: 'nobody' }; if (who.id === me) return { no: 'self' }; const name = who.name, pair = (sql, ...more) => env.DB.prepare(sql).bind(me, who.id, ...more);
+    const r = await pair('SELECT a,ok FROM friends WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)').first(); if (r && r.ok === 1) return { no: 'already', name };
+    if (r && r.a === me) { if (r.ok === -2) await pair('UPDATE friends SET ok=-1 WHERE a=?1 AND b=?2').run(); return r.ok === -2 ? { ok: 'asked', name } : { no: 'asked', name }; }
+    const n = await env.DB.prepare('SELECT COALESCE(SUM(ok=1),0) yes, COALESCE(SUM(a=?1 AND ok<1),0) open FROM friends WHERE a=?1 OR b=?1').bind(me).first(); if (n.yes >= FRIENDS || n.open >= ASKED) return { no: 'full' };
+    if (r && r.ok > -2) { await pair('UPDATE friends SET ok=1, at=?3 WHERE a=?2 AND b=?1', Date.now()).run(); return { ok: 'friends', name }; }
+    if (r) await pair('DELETE FROM friends WHERE a=?2 AND b=?1').run(); await pair('INSERT OR IGNORE INTO friends(a,b,at,ok) VALUES(?1,?2,?3,0)', Date.now()).run(); return { ok: 'asked', name }; },
+  async answer(d, env, me) { if (!ID.test(d.who)) return { no: 'nobody' }; const pair = sql => env.DB.prepare(sql).bind(me, d.who);
+    if (d.yes) { const n = await env.DB.prepare('SELECT COUNT(*) n FROM friends WHERE (a=?1 OR b=?1) AND ok=1').bind(me).first(); if (n.n >= FRIENDS) return { no: 'full' }; await pair('UPDATE friends SET ok=1 WHERE a=?2 AND b=?1 AND ok=0').run(); }
+    else await env.DB.batch([pair('DELETE FROM friends WHERE ok=1 AND ((a=?1 AND b=?2) OR (a=?2 AND b=?1))'), pair('UPDATE friends SET ok=-1 WHERE a=?2 AND b=?1 AND ok=0'), pair('DELETE FROM friends WHERE a=?1 AND b=?2 AND ok=0'), pair('UPDATE friends SET ok=-2 WHERE a=?1 AND b=?2 AND ok=-1')]);
+    return MINE.friends(d, env, me); },
+  // the board at the inn: who offers himself, has been here in the last 30 days and has raids left today. Friends first, then whoever was here last
+  async ads(d, env, me) { const r = await env.DB.prepare(`SELECT p.id, p.name, p.hero, p.fit, p.level, p.won, p.card, p.shape, p.deck, p.fee, p.says, EXISTS(SELECT 1 FROM friends f WHERE f.ok=1 AND ((f.a=?1 AND f.b=p.id) OR (f.b=?1 AND f.a=p.id))) friend FROM players p
+      WHERE p.ad=1 AND p.id<>?1 AND p.seen>?2 AND (SELECT COUNT(*) FROM hires h WHERE h.owner=p.id AND h.at>=?3)<?4 ORDER BY friend DESC, p.seen DESC LIMIT ?5`).bind(me, Date.now() - 30 * DAY, today(), HIRES, ADS).all(); return { list: r.results.map(q => ({ ...q, deck: parseList(q.deck) })) }; },
+  // a raid is over: whoever was hired for it gets what he asks for
+  async raid(d, env, me) { const L = (Array.isArray(d.who) ? d.who : []).filter(id => ID.test(id) && id !== me).slice(0, 2); if (!L.length) return { ok: 0 }; const boss = SHAPE.test(d.boss) ? d.boss : '', now = Date.now();
+    const mine = await env.DB.prepare('SELECT COUNT(*) n FROM hires WHERE who=?1 AND at>=?2').bind(me, today()).first(); if (mine.n >= 40) return { ok: 0 };          // nobody plays twenty raids a day
+    const r = await env.DB.batch(L.map(id => env.DB.prepare('INSERT INTO hires(at,owner,who,boss,fee,won,told) SELECT ?1, id, ?2, ?3, fee, ?4, 0 FROM players WHERE id=?5 AND (SELECT COUNT(*) FROM hires h WHERE h.owner=?5 AND h.at>=?6)<?7').bind(now, me, boss, d.won ? 1 : 0, id, today(), HIRES))); return { ok: r.reduce((n, q) => n + q.meta.changes, 0) }; },
+};
+async function play(request, env, old, ip) {
+  const d = parse(await read(request, MOST.play)); if (!d || typeof d.do !== 'string') return say('what?', 400);
+  if (Object.hasOwn(DO, d.do)) return answer(await DO[d.do](d, env, ip));
+  if (!Object.hasOwn(MINE, d.do)) return say('what?', 400);
+  const r = KEY.test(d.key) && await env.DB.prepare('SELECT player FROM keys WHERE hash=?1').bind(await fingerprint(d.key)).first(); if (!r) return answer({ no: 'key' });
+  return answer(await MINE[d.do](d, env, r.player));
+}
+
+const WAYS = { 'POST /api/log': takeLog, 'POST /api/save': keepSave, 'GET /api/save': giveSave, 'POST /api/code': makeCode, 'POST /api/take': takeCode, 'POST /api/play': play };
 
 export default {
   async fetch(request, env) {
@@ -105,7 +187,7 @@ export default {
       // a limit per visitor and minute. His internet address is only the name of the counter and is kept nowhere
       const guard = way === takeCode || way === makeCode ? env.CODES : env.CALLS, ip = request.headers.get('cf-connecting-ip') || 'nobody', size = request.method === 'GET' ? 0 : +(request.headers.get('content-length') || MOST.code);
       if (guard && !(await guard.limit({ key: ip, delta: 1 + Math.min(10, Math.floor(size / WEIGHT)) })).success) return say('too often', 429, old ? { 'access-control-allow-origin': OLD } : {});
-      return await way(request, env, old);
+      return await way(request, env, old, ip);
     } catch (e) {
       console.error(JSON.stringify({ what, error: String(e && e.message || e).slice(0, 300) }));
       return say('sorry', 500, old ? { 'access-control-allow-origin': OLD } : {});
