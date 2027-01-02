@@ -18,7 +18,7 @@
 
 const MOVED = '__Host-tetra-moved', OLD = 'https://sssy8.github.io';          // where the game lived before. From there, and from nowhere else, another page may hand saved games over
 const DAY = 86400000, COOKIE = '__Host-tetra', KEEP = 400 * 86400, STAY = 30;          // STAY: so many days an older state of a saved game is kept
-const MOST = { log: 360000, save: 90000, code: 600000, take: 200, play: 4000 }, WEIGHT = 30000;          // letters a message may have. WEIGHT: a long one counts as several, so that nobody can fill the database in a few minutes (a saved game has about 3,000, a piece of a log 300)
+const MOST = { log: 360000, save: 90000, code: 600000, take: 200, play: 4000 }, WEIGHT = 12000;          // letters a message may have. WEIGHT: a long one counts as several, so that nobody can fill the database in a few minutes (a saved game has about 3,000, a piece of a log 300)
 const HERO = /^[a-z]{2,16}$/, CARD = /^[a-z0-9:~+*!^%_-]{2,64}$/, SHAPE = /^[a-z0-9-]{1,40}$/, ID = /^[a-z0-9]{12}$/, KEY = /^[0-9a-f]{64}$/;
 const FRIENDS = 50, ASKED = 20, KEYS = 12, HIRES = 3, ADS = 24, FEE = [5, 150];          // HIRES: so many raids a day a player can be hired for
 const PACK = /^[ZP][A-Za-z0-9+/]{2,}={0,2}$/, KINDS = ['fight', 'mini', 'bought'], ENDS = ['w', 'l', 'd', 'x', 'b'];
@@ -132,32 +132,37 @@ const answer = o => say(JSON.stringify(o)), lowId = () => [...crypto.getRandomVa
 const look = d => [typeof d.hero === 'string' && HERO.test(d.hero) ? d.hero : 'mira', typeof d.fit === 'string' && /^[a-z-]{2,20}$/.test(d.fit) ? d.fit : '', Math.max(1, number(d.level, 999)), number(d.won, 9999), typeof d.card === 'string' && CARD.test(d.card) ? d.card : null, typeof d.shape === 'string' && SHAPE.test(d.shape) ? d.shape : null, JSON.stringify((Array.isArray(d.deck) ? d.deck : []).filter(e => typeof e === 'string' && CARD.test(e)).slice(0, 9))];
 const today = () => Math.floor(Date.now() / DAY) * DAY;
 
-// a held name: is it him? One of his devices (the page says which it is, and the last copy of its games says so too), or he has just come from the old address
+// a held name: is it him? One of his devices (the page says which it is, and the last copy of its games says so too). Each of them gets a key for the same player: somebody who played on his phone and on his computer under one name stays one player. As long as nobody has come yet (used), also whoever has just brought his games along from the old address
+const HELD = 'SELECT p.id, h.devices, EXISTS(SELECT 1 FROM keys k WHERE k.player=p.id) used FROM players p LEFT JOIN held h ON h.player=p.id WHERE p.fold=?1';
 async function mayHave(held, d, env, request) {
   const list = parseList(held.devices), own = secretOf(request), moved = (/(?:^|;\s*)__Host-tetra-moved=([0-9A-Z]{26})(?:;|$)/.exec(request.headers.get('cookie') || '') || [])[1];
   if (typeof d.device === 'string' && list.includes(d.device)) return true;
   const r = own && await env.DB.prepare('SELECT device FROM saves WHERE key=?1').bind(await fingerprint(own)).first(); if (r && list.includes(r.device)) return true;
-  return !!(moved && await env.DB.prepare('SELECT 1 FROM codes WHERE code=?1 AND until>?2').bind(await fingerprint(moved), Date.now()).first());
+  return !!(!held.used && moved && await env.DB.prepare('SELECT 1 FROM codes WHERE code=?1 AND until>?2').bind(await fingerprint(moved), Date.now()).first());
 }
 const DO = {
+  // THE RANKING on the first page (the designer, 2 Jan 2027: "can you add player rankings on the homepage, with their names? showing highest character level, and highest map reached"). best: the highest level a player has ever had · far: the furthest map, a number that grows with the way, the page knows the names. Whoever has won nothing yet isn't in it. mine: the players of this browser, with their places, also far down
+  async top(d, env) { const order = 'best DESC, far DESC, won DESC, born', mine = (Array.isArray(d.mine) ? d.mine : []).filter(id => typeof id === 'string' && ID.test(id)).slice(0, 3);
+    const [l, m] = await env.DB.batch([env.DB.prepare(`SELECT id,name,hero,best,far,won FROM players WHERE won>0 ORDER BY ${order} LIMIT 50`), env.DB.prepare(`SELECT p.id,p.name,p.hero,p.best,p.far,p.won, 1+(SELECT COUNT(*) FROM players q WHERE q.won>0 AND (q.best>p.best OR q.best=p.best AND (q.far>p.far OR q.far=p.far AND (q.won>p.won OR q.won=p.won AND q.born<p.born)))) place FROM players p WHERE p.won>0 AND p.id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(mine))]);
+    const show = ({ id, best, ...q }) => ({ ...q, level: best, ...(mine.includes(id) ? { me: 1 } : {}) }); return { list: l.results.map(show), mine: m.results.map(show) }; },
   // is this name free? Also for somebody who is still writing it
-  async name(d, env, ip, request) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const r = await env.DB.prepare('SELECT p.id, h.devices FROM players p LEFT JOIN held h ON h.player=p.id WHERE p.fold=?1').bind(fold(name)).first(), mine = Array.isArray(d.mine) ? d.mine : []; return !r ? { ok: 1 } : mine.includes(r.id) ? { ok: 1, is: r.id } : r.devices && await mayHave(r, d, env, request) ? { ok: 1 } : { no: r.devices ? 'held' : 'taken' }; },          // mine: the players of this browser. is: it is one of them
+  async name(d, env, ip, request) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const r = await env.DB.prepare(HELD).bind(fold(name)).first(), mine = Array.isArray(d.mine) ? d.mine : []; return !r ? { ok: 1 } : mine.includes(r.id) ? { ok: 1, is: r.id } : r.devices && await mayHave(r, d, env, request) ? { ok: 1 } : { no: r.devices && !r.used ? 'held' : 'taken' }; },          // mine: the players of this browser. is: it is one of them
   // a free name for somebody who doesn't want to think of one
   async idea(d, env) { const base = plain(d.name).slice(0, 10) || 'Hero', L = Array.from({ length: 6 }, (_, i) => `${base} ${(crypto.getRandomValues(new Uint32Array(1))[0] % (i < 3 ? 90 : 900)) + (i < 3 ? 10 : 100)}`), r = await env.DB.prepare('SELECT fold FROM players WHERE fold IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(L.map(fold))).all(), had = r.results.map(q => q.fold); return { name: okName(base) ? L.find(n => !had.includes(fold(n))) || '' : '' }; },
   async join(d, env, ip, request) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; if (env.CODES && !(await env.CODES.limit({ key: ip, delta: 3 })).success) return { no: 'often' }; const id = lowId(), key = secret(), now = Date.now();
-    const r = await env.DB.prepare('INSERT INTO players(id,name,fold,hero,fit,level,won,card,shape,deck,born,seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(fold) DO NOTHING').bind(id, name, fold(name), ...look(d), now).run();
+    const r = await env.DB.prepare('INSERT INTO players(id,name,fold,hero,fit,level,won,card,shape,deck,born,seen,best,far) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?6,?12) ON CONFLICT(fold) DO NOTHING').bind(id, name, fold(name), ...look(d), now, number(d.far, 99)).run();
     if (!r.meta.changes) {          // somebody has it. Or it is held, and here he is
-      const h = await env.DB.prepare('SELECT p.id, h.devices FROM players p JOIN held h ON h.player=p.id WHERE p.fold=?1').bind(fold(name)).first(); if (!h) return { no: 'taken' }; if (!await mayHave(h, d, env, request)) return { no: 'held' };
-      const [gone] = await env.DB.batch([env.DB.prepare('DELETE FROM held WHERE player=?1').bind(h.id), env.DB.prepare('UPDATE players SET name=?2, hero=?3, fit=?4, level=?5, won=?6, card=?7, shape=?8, deck=?9, seen=?10 WHERE id=?1').bind(h.id, name, ...look(d), now)]); if (!gone.meta.changes) return { no: 'taken' };
-      await env.DB.prepare('INSERT INTO keys(hash,player,at) VALUES(?1,?2,?3)').bind(await fingerprint(key), h.id, now).run(); return { id: h.id, key, name }; }
+      const h = await env.DB.prepare(HELD).bind(fold(name)).first(); if (!h || !h.devices) return { no: 'taken' }; if (!await mayHave(h, d, env, request)) return { no: h.used ? 'taken' : 'held' };
+      const jobs = [env.DB.prepare('INSERT INTO keys(hash,player,at) VALUES(?1,?2,?3)').bind(await fingerprint(key), h.id, now)]; if (!h.used) jobs.push(env.DB.prepare('UPDATE players SET name=?2, hero=?3, fit=?4, level=?5, won=?6, card=?7, shape=?8, deck=?9, seen=?10, best=MAX(best,?5), far=MAX(far,?11) WHERE id=?1').bind(h.id, name, ...look(d), now, number(d.far, 99)));
+      await env.DB.batch(jobs); return { id: h.id, key, name }; }
     await env.DB.prepare('INSERT INTO keys(hash,player,at) VALUES(?1,?2,?3)').bind(await fingerprint(key), id, now).run(); return { id, key, name }; },
 };
 const MINE = {
-  async rename(d, env, me, request) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const had = await env.DB.prepare('SELECT p.id, h.devices FROM players p LEFT JOIN held h ON h.player=p.id WHERE p.fold=?1').bind(fold(name)).first();
-    if (had && had.id !== me) { if (!had.devices) return { no: 'taken' }; if (!await mayHave(had, d, env, request)) return { no: 'held' }; await env.DB.batch([env.DB.prepare('DELETE FROM held WHERE player=?1').bind(had.id), env.DB.prepare('DELETE FROM players WHERE id=?1').bind(had.id)]); }
+  async rename(d, env, me, request) { const name = plain(d.name); if (!okName(name)) return { no: 'bad' }; const had = await env.DB.prepare(HELD).bind(fold(name)).first();
+    if (had && had.id !== me) { if (!had.devices || had.used) return { no: 'taken' }; if (!await mayHave(had, d, env, request)) return { no: 'held' }; await env.DB.batch([env.DB.prepare('DELETE FROM held WHERE player=?1').bind(had.id), env.DB.prepare('DELETE FROM players WHERE id=?1').bind(had.id)]); }
     try { await env.DB.prepare('UPDATE players SET name=?2, fold=?3 WHERE id=?1').bind(me, name, fold(name)).run(); } catch (e) { if (/UNIQUE/i.test(String(e && e.message))) return { no: 'taken' }; throw e; } return { ok: 1, name }; },
   // how the player looks now, and what is new for him: who asks for his friendship, and who has taken him along to a raid
-  async tell(d, env, me) { const on = d.ad ? 1 : 0, fee = Math.min(FEE[1], Math.max(FEE[0], number(d.fee, 999))); await env.DB.prepare('UPDATE players SET hero=?2, fit=?3, level=?4, won=?5, card=?6, shape=?7, deck=?8, ad=?9, fee=?10, says=?11, seen=?12 WHERE id=?1').bind(me, ...look(d), on, fee, number(d.says, 99), Date.now()).run(); return MINE.news(d, env, me); },
+  async tell(d, env, me) { const on = d.ad ? 1 : 0, fee = Math.min(FEE[1], Math.max(FEE[0], number(d.fee, 999))); await env.DB.prepare('UPDATE players SET hero=?2, fit=?3, level=?4, won=?5, card=?6, shape=?7, deck=?8, ad=?9, fee=?10, says=?11, seen=?12, best=MAX(best,?4), far=MAX(far,?13) WHERE id=?1').bind(me, ...look(d), on, fee, number(d.says, 99), Date.now(), number(d.far, 99)).run(); return MINE.news(d, env, me); },
   async news(d, env, me) { const [a, n, h] = await env.DB.batch([env.DB.prepare('SELECT p.name FROM friends f JOIN players p ON p.id=f.a WHERE f.b=?1 AND f.ok=0 ORDER BY f.at DESC LIMIT 20').bind(me), env.DB.prepare('SELECT COUNT(*) n FROM friends WHERE (a=?1 OR b=?1) AND ok=1').bind(me), env.DB.prepare('SELECT h.id,h.boss,h.fee,h.won,p.name,p.hero,p.fit FROM hires h LEFT JOIN players p ON p.id=h.who WHERE h.owner=?1 AND h.told=0 ORDER BY h.id LIMIT 20').bind(me)]); return { asks: a.results.map(q => q.name), friends: n.results[0].n, hires: h.results }; },
   async paid(d, env, me) { await env.DB.prepare('UPDATE hires SET told=1 WHERE owner=?1 AND told=0 AND id<=?2').bind(me, number(d.upto, 1e12)).run(); return { ok: 1 }; },
   // FRIENDS: both have to want it. a has asked b · ok 1: they are friends, 0: not answered yet, -1: b has said no (a is told nothing, and nobody can ask b again and again), -2: and a has taken it back
@@ -200,7 +205,7 @@ export default {
     if (!old && (request.method === 'GET' ? site && site !== 'same-origin' : from !== url.origin)) return say('not from here', 403);
     try {
       // a limit per visitor and minute. His internet address is only the name of the counter and is kept nowhere
-      const guard = way === takeCode || way === makeCode ? env.CODES : env.CALLS, ip = request.headers.get('cf-connecting-ip') || 'nobody', size = request.method === 'GET' ? 0 : +(request.headers.get('content-length') || MOST.code);
+      const guard = way === takeCode || way === makeCode ? env.CODES : way === play ? env.TALKS : env.CALLS, ip = request.headers.get('cf-connecting-ip') || 'nobody', size = request.method === 'GET' ? 0 : +(request.headers.get('content-length') || MOST.code);
       if (guard && !(await guard.limit({ key: ip, delta: 1 + Math.min(10, Math.floor(size / WEIGHT)) })).success) return say('too often', 429, old ? { 'access-control-allow-origin': OLD } : {});
       return await way(request, env, old, ip);
     } catch (e) {

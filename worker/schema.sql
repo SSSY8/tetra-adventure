@@ -30,11 +30,13 @@ CREATE TABLE IF NOT EXISTS codes(
 ) STRICT, WITHOUT ROWID;
 
 -- THE PLAYERS (the designer, 2 Jan 2027, 1240: "it requires building a database of players and forcing unique names"): every seat of every browser that has joined. fold: the name without capitals, accents, spaces and signs, it exists only once.
--- card, shape: the star card and the star shape · deck: the cards he plays with · ad, fee, says: whether he offers himself for raids, for how much, and which line he says
+-- card, shape: the star card and the star shape · deck: the cards he plays with · ad, fee, says: whether he offers himself for raids, for how much, and which line he says · best, far: the highest level and the furthest map there ever were, for the ranking
 CREATE TABLE IF NOT EXISTS players(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, fold TEXT NOT NULL UNIQUE, hero TEXT NOT NULL, fit TEXT NOT NULL, level INTEGER NOT NULL, won INTEGER NOT NULL, card TEXT, shape TEXT, deck TEXT NOT NULL,
-  ad INTEGER NOT NULL DEFAULT 0, fee INTEGER NOT NULL DEFAULT 0, says INTEGER NOT NULL DEFAULT 0, born INTEGER NOT NULL, seen INTEGER NOT NULL
+  ad INTEGER NOT NULL DEFAULT 0, fee INTEGER NOT NULL DEFAULT 0, says INTEGER NOT NULL DEFAULT 0, born INTEGER NOT NULL, seen INTEGER NOT NULL,
+  best INTEGER NOT NULL DEFAULT 1, far INTEGER NOT NULL DEFAULT 0
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS players_best ON players(best DESC, far DESC, won DESC, born) WHERE won>0;
 CREATE INDEX IF NOT EXISTS players_ad ON players(seen) WHERE ad=1;
 
 -- who may speak for a player: the fingerprint of a key, one for every browser he plays in
